@@ -123,6 +123,58 @@ impl Sshfs {
         }
     }
 
+    /// sftp経由でファイルを開く。
+    fn sftp_file_open(
+        &self,
+        file_name: impl AsRef<Path>,
+        flags: OpenFlagsFuser,
+        mode: u32,
+    ) -> Result<ssh2::File, Error> {
+        let file_name = file_name.as_ref();
+        let mut flags_ssh2 = OpenFlagsSsh2::empty();
+        if flags.0 & libc::O_WRONLY != 0 {
+            flags_ssh2.insert(OpenFlagsSsh2::WRITE);
+        } else if flags.0 & libc::O_RDWR != 0 {
+            flags_ssh2.insert(OpenFlagsSsh2::READ);
+            flags_ssh2.insert(OpenFlagsSsh2::WRITE);
+        } else {
+            flags_ssh2.insert(OpenFlagsSsh2::READ);
+        }
+        if flags.0 & libc::O_APPEND != 0 {
+            flags_ssh2.insert(OpenFlagsSsh2::APPEND);
+        }
+        if flags.0 & libc::O_CREAT != 0 {
+            flags_ssh2.insert(OpenFlagsSsh2::CREATE);
+        }
+        if flags.0 & libc::O_TRUNC != 0 {
+            flags_ssh2.insert(OpenFlagsSsh2::TRUNCATE);
+        }
+        if flags.0 & libc::O_EXCL != 0 {
+            flags_ssh2.insert(OpenFlagsSsh2::EXCLUSIVE);
+        }
+
+        debug!(
+            "[sftp_file_open] filename='{:?}', openflag = {:?}, bit = {:x}",
+            file_name,
+            flags_ssh2,
+            flags_ssh2.bits()
+        );
+        match self
+            .sftp
+            .open_mode(file_name, flags_ssh2, mode as i32, ssh2::OpenType::File)
+        {
+            Ok(file) => Ok(file),
+            Err(e) => {
+                let e = Error::from(e);
+                debug!(
+                    "[sftp_file_open] error: filename='{:?}', mode={:?}, err={}",
+                    file_name, flags_ssh2, e
+                );
+                Err(e)
+            }
+        }
+    }
+
     /// rmdir失敗時のssh2エラーをerrnoに変換する。
     /// 一部のSFTPサーバ/ライブラリでは、空でないディレクトリ削除時に
     /// ENOTEMPTY相当を直接返さず、曖昧な失敗コードになるため補正する。
@@ -312,47 +364,80 @@ impl Filesystem for Sshfs {
             return;
         };
 
-        let mut flags_ssh2 = OpenFlagsSsh2::empty();
-        if flags.0 & libc::O_WRONLY != 0 {
-            flags_ssh2.insert(OpenFlagsSsh2::WRITE);
-        } else if flags.0 & libc::O_RDWR != 0 {
-            flags_ssh2.insert(OpenFlagsSsh2::READ);
-            flags_ssh2.insert(OpenFlagsSsh2::WRITE);
-        } else {
-            flags_ssh2.insert(OpenFlagsSsh2::READ);
-        }
-        if flags.0 & libc::O_APPEND != 0 {
-            flags_ssh2.insert(OpenFlagsSsh2::APPEND);
-        }
-        if flags.0 & libc::O_CREAT != 0 {
-            flags_ssh2.insert(OpenFlagsSsh2::CREATE);
-        }
-        if flags.0 & libc::O_TRUNC != 0 {
-            flags_ssh2.insert(OpenFlagsSsh2::TRUNCATE);
-        }
-        if flags.0 & libc::O_EXCL != 0 {
-            flags_ssh2.insert(OpenFlagsSsh2::EXCLUSIVE);
-        }
-
-        debug!(
-            "[open] filename='{:?}', openflag = {:?}, bit = {:x}",
-            file_name,
-            flags_ssh2,
-            flags_ssh2.bits()
-        );
-        match self
-            .sftp
-            .open_mode(&file_name, flags_ssh2, 0o777, ssh2::OpenType::File)
-        {
+        debug!("[open] filename='{:?}'", file_name,);
+        match self.sftp_file_open(&file_name, flags, 0o777) {
             Ok(file) => {
                 let fh = FileHandle(self.fhandls.add_file(file));
                 reply.opened(fh, FopenFlags::empty());
             }
             Err(e) => {
-                let e = Error::from(e);
                 warn!(
-                    "file-open error: filename='{:?}', mode={:?}, err={}",
-                    file_name, flags_ssh2, e
+                    "[open] sftp_file_open error: filename='{:?}', flags={:?}, err={}",
+                    file_name, flags, e
+                );
+                reply.error(e.into());
+            }
+        }
+    }
+
+    fn create(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        flags: i32,
+        reply: fuser::ReplyCreate,
+    ) {
+        debug!(
+            "[create] start: parent={}, name={:?}, mode={:o}, flags={:x}",
+            parent, name, mode, flags
+        );
+        let Some(mut path) = self.inodes.get_path(parent) else {
+            let err = Error(Errno::ENOENT);
+            warn!(
+                "[create] parent directory not found. parent inode={}",
+                parent
+            );
+            reply.error(err.into());
+            return;
+        };
+        path.push(name);
+
+        let create_flags = OpenFlagsFuser(flags | libc::O_CREAT);
+
+        debug!(
+            "[create] filename='{:?}', openflag = {:?}",
+            path, create_flags,
+        );
+        match self.sftp_file_open(&path, create_flags, mode) {
+            Ok(file) => {
+                let attr = match self.getattr_from_ssh2(&path, _req.uid(), _req.gid()) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        error!(
+                            "[create] failed to get attributes for new file. path={:?}, err={}",
+                            path, e
+                        );
+                        reply.error(e.into());
+                        return;
+                    }
+                };
+                self.inodes.add(&path);
+                let fh = FileHandle(self.fhandls.add_file(file));
+                reply.created(
+                    &Duration::from_secs(1),
+                    &attr,
+                    Generation(0),
+                    fh,
+                    FopenFlags::empty(),
+                );
+            }
+            Err(e) => {
+                warn!(
+                    "[create] sftp_file_open error: filename='{:?}', flags={:?}, err={}",
+                    path, create_flags, e
                 );
                 reply.error(e.into());
             }
@@ -579,6 +664,7 @@ impl Filesystem for Sshfs {
                 return;
             }
         };
+        self.inodes.add(&new_name);
         reply.entry(&Duration::from_secs(1), &new_attr, Generation(0));
         debug!(
             "[mknod] Ok: created file {:?} with inode {}",
