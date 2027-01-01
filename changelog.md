@@ -1,4 +1,8 @@
 # 更新履歴
+## v0.4.2 (2026-12-31)
+- (internal) 依存クレート群の更新。
+- (internal) daemonizeクレートの非推奨化に伴い、デーモン化をnixクレートに変更。
+
 ## v0.4.1 (2026-10-29)
 - (internal)依存クレート群の更新。
 - (feature) create APIの実装。

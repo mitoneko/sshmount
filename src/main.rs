@@ -6,9 +6,9 @@ mod ssh_filesystem;
 use anyhow::{Context, Result};
 use clap::Parser;
 use cmdline_opt::Opt;
-use daemonize::Daemonize;
 use fuse_util::{make_full_path, make_mount_option, make_remote_path};
 use log::{error, info};
+use nix::unistd::daemon;
 use ssh_connect::make_ssh_session;
 use tikv_jemallocator::Jemalloc;
 
@@ -40,12 +40,11 @@ fn main() -> Result<()> {
 
     // プロセスのデーモン化
     if opt.daemon {
-        let daemonize = Daemonize::new();
-        if let Err(e) = daemonize.start() {
-            error!("daemonization filed.(error: {})", e);
-            eprintln!("daemonization filed.(error: {})", e);
-        }
+        daemon(false, false)
+            .inspect_err(|e| error!("daemonization failed.(error: {})", e))
+            .context("daemozization failed.")?;
     }
+
     // ファイルシステムへのマウント実行
     let fs = ssh_filesystem::Sshfs::new(ssh, &path).map_err(|e| {
         error!("Failed to create Sshfs.(error: {})", e);
