@@ -1,4 +1,16 @@
 # 更新履歴
+## v0.4.2 (2026-12-31)
+- (internal) 依存クレート群の更新。
+- (internal) daemonizeクレートの非推奨化に伴い、デーモン化をnixクレートに変更。
+- (internal) fuserクレートの更新に伴い、filesystem内の引数等の調整
+- (fix) fseekの実装を廃止。(fseek(2)の仕様の解釈を誤っていた。ここで処理すべきではない。)
+
+## v0.4.1 (2026-10-29)
+- (internal)依存クレート群の更新。
+- (feature) create APIの実装。
+- (internal) 統合テストに、create時の各種フラグの挙動のテストを追加。
+- (bug) mknodの実行時に、Inodeテーブルへの登録が抜けていたバグの修正。
+
 ## v0.4.0 (2026-09-27)
 
 - (internal)依存クレート群の更新。
