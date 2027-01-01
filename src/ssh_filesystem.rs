@@ -9,15 +9,15 @@ use mutex_lock_ext::MutexLockExt;
 
 use anyhow::Context;
 use fuser::{
-    BsdFileFlags, Errno, FileAttr, FileHandle, Filesystem, FopenFlags, Generation, INodeNo,
-    LockOwner, OpenFlags as OpenFlagsFuser, RenameFlags, ReplyAttr, ReplyData, ReplyDirectory,
-    ReplyEntry, Request, WriteFlags,
+    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner,
+    Mode, OpenFlags as OpenFlagsFuser, Owner, RenameFlags, ReplyAttr, ReplyData, ReplyDirectory,
+    ReplyEntry, Request, SecurityContext, SetAttr, WriteFlags,
 };
 use log::{debug, error, warn};
 use ssh2::{ErrorCode, OpenFlags as OpenFlagsSsh2, OpenType, Session, Sftp};
 use std::{
     ffi::OsStr,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -203,7 +203,11 @@ impl Filesystem for Sshfs {
             return;
         };
         path.push(Path::new(name));
-        match self.getattr_from_ssh2(&path, req.uid(), req.gid()) {
+        match self.getattr_from_ssh2(
+            &path,
+            req.uid().unwrap_or_default(),
+            req.gid().unwrap_or_default(),
+        ) {
             Ok(attr) => {
                 debug!("[lookup Ok] inode:{:?}, kind:{:?}", attr.ino, attr.kind);
                 reply.entry(&Duration::from_secs(1), &attr, Generation(0))
@@ -222,7 +226,11 @@ impl Filesystem for Sshfs {
             reply.error(Errno::ENOENT);
             return;
         };
-        match self.getattr_from_ssh2(&path, req.uid(), req.gid()) {
+        match self.getattr_from_ssh2(
+            &path,
+            req.uid().unwrap_or_default(),
+            req.gid().unwrap_or_default(),
+        ) {
             Ok(attr) => {
                 debug!("[getattr Ok] inode:{:?}, kind:{:?}", attr.ino, attr.kind);
                 reply.attr(&Duration::from_secs(1), &attr);
@@ -357,7 +365,14 @@ impl Filesystem for Sshfs {
         }
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlagsFuser, reply: fuser::ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        flags: OpenFlagsFuser,
+        _kill_suid_gid: bool,
+        reply: fuser::ReplyOpen,
+    ) {
         debug!("[open] start: ino={}, flags={:x}", ino, flags);
         let Some(file_name) = self.inodes.get_path(ino) else {
             reply.error(Errno::ENOENT);
@@ -382,12 +397,15 @@ impl Filesystem for Sshfs {
 
     fn create(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        _umask: u32,
-        flags: i32,
+        mode: Mode,
+        _umask: Mode,
+        flags: OpenFlagsFuser,
+        _kill_suid_gid: bool,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: fuser::ReplyCreate,
     ) {
         debug!(
@@ -405,15 +423,19 @@ impl Filesystem for Sshfs {
         };
         path.push(name);
 
-        let create_flags = OpenFlagsFuser(flags | libc::O_CREAT);
+        let create_flags = OpenFlagsFuser(flags.0 | libc::O_CREAT);
 
         debug!(
             "[create] filename='{:?}', openflag = {:?}",
             path, create_flags,
         );
-        match self.sftp_file_open(&path, create_flags, mode) {
+        match self.sftp_file_open(&path, create_flags, mode.bits() as u32) {
             Ok(file) => {
-                let attr = match self.getattr_from_ssh2(&path, _req.uid(), _req.gid()) {
+                let attr = match self.getattr_from_ssh2(
+                    &path,
+                    req.uid().unwrap_or_default(),
+                    req.gid().unwrap_or_default(),
+                ) {
                     Ok(a) => a,
                     Err(e) => {
                         error!(
@@ -555,80 +577,29 @@ impl Filesystem for Sshfs {
         debug!("[write] Ok: written_size={}", data.len());
     }
 
-    fn lseek(
-        &self,
-        _req: &Request,
-        _ino: INodeNo,
-        fh: FileHandle,
-        offset: i64,
-        whence: i32,
-        reply: fuser::ReplyLseek,
-    ) {
-        debug!(
-            "[lseek] start: fh={}, offset={}, whence={}",
-            fh, offset, whence
-        );
-        let seek_from = match whence {
-            libc::SEEK_SET => {
-                if offset >= 0 {
-                    SeekFrom::Start(offset as u64)
-                } else {
-                    let err = Error(Errno::EINVAL);
-                    warn!("[lseek] invalid offset for SEEK_SET: offset={}", offset);
-                    reply.error(err.into());
-                    return;
-                }
-            }
-            libc::SEEK_CUR => SeekFrom::Current(offset),
-            libc::SEEK_END => SeekFrom::End(offset),
-            _ => {
-                let err = Error(Errno::EINVAL);
-                warn!("[lseek] invalid whence value: whence={}", whence);
-                reply.error(err.into());
-                return;
-            }
-        };
-        let Some(file_mutex) = self.fhandls.get_file(fh.0) else {
-            let err = Error(Errno::EBADF);
-            warn!("[lseek] file handle not found. err={}", err);
-            reply.error(err.into());
-            return;
-        };
-        let file = &mut file_mutex.lock_or_panic("lseek", "file handle");
-        let pos = match file.seek(seek_from) {
-            Ok(p) => p,
-            Err(e) => {
-                let err = Error::from(e);
-                warn!("[lseek] file seek error. err={}", err);
-                reply.error(err.into());
-                return;
-            }
-        };
-        reply.offset(pos as i64);
-        debug!("[lseek] Ok: new_offset={}", pos);
-    }
-
     fn mknod(
         &self,
         req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        umask: u32,
+        kind: FileType,
+        mode: Mode,
+        umask: Mode,
         _rdev: u32,
+        _owner: Owner,
+        _sequrity_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         debug!(
             "[mknod] start: parent={}, name={:?}, mode={:o}, umask={:o}",
             parent, name, mode, umask
         );
-        if mode & libc::S_IFMT != libc::S_IFREG {
+        if kind != FileType::RegularFile {
             let err = Error(Errno::EPERM);
-            warn!("[mknod] only regular files are supported. mode={:o}", mode);
+            warn!("[mknod] only regular files are supported. mode={:?}", kind);
             reply.error(err.into());
             return;
         }
-        let mode = mode & (!umask | libc::S_IFMT);
         let Some(mut new_name) = self.inodes.get_path(parent) else {
             let err = Error(Errno::ENOENT);
             warn!(
@@ -642,7 +613,7 @@ impl Filesystem for Sshfs {
         if let Err(e) = self.sftp.open_mode(
             &new_name,
             OpenFlagsSsh2::CREATE,
-            mode as i32,
+            mode.bits() as i32,
             OpenType::File,
         ) {
             let err = Error::from(e);
@@ -653,7 +624,11 @@ impl Filesystem for Sshfs {
             reply.error(err.into());
             return;
         }
-        let new_attr = match self.getattr_from_ssh2(&new_name, req.uid(), req.gid()) {
+        let new_attr = match self.getattr_from_ssh2(
+            &new_name,
+            req.uid().unwrap_or_default(),
+            req.gid().unwrap_or_default(),
+        ) {
             Ok(a) => a,
             Err(e) => {
                 warn!(
@@ -703,8 +678,10 @@ impl Filesystem for Sshfs {
         req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        umask: u32,
+        mode: Mode,
+        umask: Mode,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         debug!(
@@ -722,10 +699,14 @@ impl Filesystem for Sshfs {
         };
         path.push(name);
 
-        let mode = (mode & (!umask) & 0o777) as i32;
+        let mode = (mode & (!umask)).bits() as i32;
 
         match self.sftp.mkdir(&path, mode) {
-            Ok(_) => match self.getattr_from_ssh2(&path, req.uid(), req.gid()) {
+            Ok(_) => match self.getattr_from_ssh2(
+                &path,
+                req.uid().unwrap_or_default(),
+                req.gid().unwrap_or_default(),
+            ) {
                 Ok(attr) => {
                     reply.entry(&Duration::from_secs(1), &attr, Generation(0));
                     debug!(
@@ -781,6 +762,8 @@ impl Filesystem for Sshfs {
         parent: INodeNo,
         name: &OsStr,
         link: &Path,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         debug!(
@@ -798,7 +781,11 @@ impl Filesystem for Sshfs {
         };
         target.push(name);
         match self.sftp.symlink(link, &target) {
-            Ok(_) => match self.getattr_from_ssh2(&target, req.uid(), req.gid()) {
+            Ok(_) => match self.getattr_from_ssh2(
+                &target,
+                req.uid().unwrap_or_default(),
+                req.gid().unwrap_or_default(),
+            ) {
                 Ok(attr) => {
                     reply.entry(&Duration::from_secs(1), &attr, Generation(0));
                     debug!(
@@ -829,36 +816,24 @@ impl Filesystem for Sshfs {
         &self,
         req: &Request,
         ino: INodeNo,
-        mode: Option<u32>,
-        _uid: Option<u32>,
-        _gid: Option<u32>,
-        size: Option<u64>,
-        atime: Option<fuser::TimeOrNow>,
-        mtime: Option<fuser::TimeOrNow>,
-        _ctime: Option<std::time::SystemTime>,
+        changes: SetAttr,
         _fh: Option<FileHandle>,
-        _crtime: Option<std::time::SystemTime>,
-        _chgtime: Option<std::time::SystemTime>,
-        _bkuptime: Option<std::time::SystemTime>,
-        _flags: Option<BsdFileFlags>,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
-        debug!(
-            "[setattr] start: ino={}, mode={:?}, size={:?}, atime={:?}, mtime={:?}",
-            ino, mode, size, atime, mtime
-        );
+        debug!("[setattr] start: ino={}, changes={:?}", ino, changes);
         let stat = ssh2::FileStat {
-            size,
+            size: changes.size,
             uid: None,
             gid: None,
-            perm: mode,
-            atime: atime.map(|t| {
+            perm: changes.mode.map(|m| m.bits() as u32),
+            atime: changes.atime.map(|t| {
                 Self::conv_timeornow2systemtime(&t)
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs()
             }),
-            mtime: mtime.map(|t| {
+            mtime: changes.mtime.map(|t| {
                 Self::conv_timeornow2systemtime(&t)
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -873,7 +848,11 @@ impl Filesystem for Sshfs {
         };
         match self.sftp.setstat(&filename, stat) {
             Ok(_) => {
-                let stat = self.getattr_from_ssh2(&filename, req.uid(), req.gid());
+                let stat = self.getattr_from_ssh2(
+                    &filename,
+                    req.uid().unwrap_or_default(),
+                    req.gid().unwrap_or_default(),
+                );
                 match stat {
                     Ok(s) => {
                         reply.attr(&Duration::from_secs(1), &s);
@@ -907,6 +886,7 @@ impl Filesystem for Sshfs {
         newparent: INodeNo,
         newname: &OsStr,
         flags: RenameFlags,
+        _owner: Option<Owner>,
         reply: fuser::ReplyEmpty,
     ) {
         debug!(

@@ -515,6 +515,7 @@ fn thread_func(path: impl AsRef<Path>, barrier: Arc<Barrier>) -> std::io::Result
 /// - 上書きできる時、上書き対象がディレクトリの場合、エラーとなること。
 #[test]
 #[ignore]
+#[allow(clippy::suspicious_open_options)]
 fn test_file_create_flags() -> Result<(), Box<dyn std::error::Error>> {
     let root_dir = get_test_root_dir()?;
     let branch_num = uuid::Uuid::now_v7().to_string();
@@ -548,7 +549,7 @@ fn test_file_create_flags() -> Result<(), Box<dyn std::error::Error>> {
             .write(true)
             .read(true)
             .open(&test_file_base_path)?;
-        file.write("z".as_bytes())?;
+        file.write_all("z".as_bytes())?;
         file.seek(std::io::SeekFrom::Start(0))?;
         let mut file_contents = String::new();
         file.read_to_string(&mut file_contents)?;
@@ -565,7 +566,7 @@ fn test_file_create_flags() -> Result<(), Box<dyn std::error::Error>> {
             .append(true)
             .read(true)
             .open(&test_file_base_path)?;
-        file.write("y".as_bytes())?;
+        file.write_all("y".as_bytes())?;
         file.seek(std::io::SeekFrom::Start(0))?;
         let mut file_contents = String::new();
         file.read_to_string(&mut file_contents)?;
@@ -584,7 +585,7 @@ fn test_file_create_flags() -> Result<(), Box<dyn std::error::Error>> {
             .read(true)
             .write(true)
             .open(&test_file_base_path)?;
-        file.write("xyz".as_bytes())?;
+        file.write_all("xyz".as_bytes())?;
         file.seek(std::io::SeekFrom::Start(0))?;
         let mut file_contents = String::new();
         file.read_to_string(&mut file_contents)?;
