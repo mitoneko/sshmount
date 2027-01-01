@@ -9,7 +9,7 @@ mod common;
 
 use std::{
     fs::{self},
-    io::Write,
+    io::{Read, Seek, Write},
     path::Path,
     sync::{Arc, Barrier},
 };
@@ -502,5 +502,114 @@ fn thread_func(path: impl AsRef<Path>, barrier: Arc<Barrier>) -> std::io::Result
             "書き込んだ内容と読み出した内容が一致しない。"
         );
     }
+    Ok(())
+}
+
+/// [14] 各種フラグにおけるファイルの作成のテスト
+/// - ファイルが作成できること。
+/// - 作成フラグに、create及び、writeが指定されている場合、ファイルの上書きとなること。(切り捨てないこと。)
+/// - 作成フラグに、create及び、appendが指定されている場合、ファイルの追記となること。
+/// - 作成フラグに、create及び、truncateが指定されている場合、ファイルの切り捨てとなること。
+/// - 作成フラグが、create_newの場合、既存のファイルが存在する場合はエラーとなること。
+/// - 作成フラグが、create_newの場合、既存のファイルが存在しない場合は作成されること。
+/// - 上書きできる時、上書き対象がディレクトリの場合、エラーとなること。
+#[test]
+#[ignore]
+fn test_file_create_flags() -> Result<(), Box<dyn std::error::Error>> {
+    let root_dir = get_test_root_dir()?;
+    let branch_num = uuid::Uuid::now_v7().to_string();
+    let base_dir = root_dir.join(format!("test_14_dir_{}", branch_num));
+    std::fs::create_dir(&base_dir)?;
+
+    // まずは、ファイルを一つ作る。(この後、上書き対象となる。)
+    let test_file_base_path = base_dir.join("test_14_file_base");
+    {
+        let mut file = std::fs::File::create(&test_file_base_path)?;
+        file.write_all(branch_num.as_bytes())?;
+    }
+
+    // reate_newの場合、エラーとなる。
+    let result = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&test_file_base_path)
+        .expect_err("create_newだから、既存ファイルへの作成はエラーとなる。はず。");
+    assert_eq!(
+        result.kind(),
+        std::io::ErrorKind::AlreadyExists,
+        "エラー内容が違う。"
+    );
+
+    // 上書きしてみる。(creaate+write)
+    {
+        eprintln!("上書きモードで作成");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .read(true)
+            .open(&test_file_base_path)?;
+        file.write("z".as_bytes())?;
+        file.seek(std::io::SeekFrom::Start(0))?;
+        let mut file_contents = String::new();
+        file.read_to_string(&mut file_contents)?;
+        let mut hontouha = branch_num.clone().into_bytes();
+        hontouha[0] = b'z';
+        assert_eq!(file_contents.as_bytes(), hontouha, "上書きできてない。");
+    }
+
+    // 追記してみる。(create+append)
+    {
+        eprintln!("追記モードで作成");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(&test_file_base_path)?;
+        file.write("y".as_bytes())?;
+        file.seek(std::io::SeekFrom::Start(0))?;
+        let mut file_contents = String::new();
+        file.read_to_string(&mut file_contents)?;
+        let mut hontouha = branch_num.clone().into_bytes();
+        hontouha[0] = b'z';
+        hontouha.push(b'y');
+        assert_eq!(file_contents.as_bytes(), hontouha, "追記できてない。");
+    }
+
+    // 切り捨てしてみる。(create+truncate)
+    {
+        eprintln!("切り捨てモードで作成");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&test_file_base_path)?;
+        file.write("xyz".as_bytes())?;
+        file.seek(std::io::SeekFrom::Start(0))?;
+        let mut file_contents = String::new();
+        file.read_to_string(&mut file_contents)?;
+        assert_eq!(
+            file_contents.as_bytes(),
+            "xyz".as_bytes(),
+            "切り捨てできてない。"
+        );
+    }
+
+    // 上書き対象がディレクトリの場合、エラーとなること。
+    let test_sub_dir_path = base_dir.join("test_14_sub_dir");
+    fs::create_dir(&test_sub_dir_path)?;
+    let result = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&test_sub_dir_path)
+        .expect_err("上書き対象がディレクトリなので、エラーとなる。はず。");
+    assert_eq!(
+        result.kind(),
+        std::io::ErrorKind::IsADirectory,
+        "エラー内容が違う。"
+    );
+
+    // 後始末
+    fs::remove_dir_all(&base_dir)?;
     Ok(())
 }

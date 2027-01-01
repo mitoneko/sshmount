@@ -47,4 +47,5 @@ codegen-units = 1
 opt-level = "s"
 lto = "thin"
 #panic = "abort"
-strip = "debuginfo"
+debug = true
+#strip = "debuginfo"
